@@ -20,6 +20,7 @@ from astrbot.core.message.components import (
     Button,
     File,
     Image,
+    Music,
     Plain,
     Record,
 )
@@ -603,6 +604,27 @@ class MusicSender:
         if not song.audio_url:
             logger.warning(f"Cannot send a music card without audio URL: {song.source}")
             return False
+        if event.get_platform_name() == "wechat_native":
+            # WeChat Native turns a Music component into a native music card.
+            try:
+                await event.send(
+                    MessageChain(
+                        chain=[
+                            Music(
+                                _type=card_type or "custom",
+                                url=song.page_url or song.audio_url,
+                                audio=song.audio_url,
+                                title=song.name or "",
+                                content=song.artists or "",
+                                image=song.cover_url or "",
+                            )
+                        ]
+                    )
+                )
+                return True
+            except Exception as e:
+                logger.warning(f"WeChat music card send failed: {e}")
+                return False
         music_data = {
             "type": card_type or "custom",
             "url": song.page_url or song.audio_url,
@@ -769,7 +791,7 @@ class MusicSender:
             case "text":
                 return True
             case "native_card":
-                return platform == "aiocqhttp"
+                return platform in ("aiocqhttp", "wechat_native")
             case "ark_card":
                 return platform == "aiocqhttp"
             case "record_link" | "record_local":
