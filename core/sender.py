@@ -622,9 +622,25 @@ class MusicSender:
                     )
                 )
                 return True
-            except Exception as e:
-                logger.warning(f"WeChat music card send failed: {e}")
+            except ValueError as e:
+                # Rejected before anything was posted, e.g. cards disabled.
+                logger.warning(f"WeChat music card rejected: {e}")
                 return False
+            except Exception as e:
+                status = getattr(e, "status", None)
+                if getattr(e, "state", None) in ("failed", "cancelled") or (
+                    isinstance(status, int)
+                    and 400 <= status < 500
+                    and status not in (408, 429)
+                ):
+                    logger.warning(f"WeChat music card send failed: {e}")
+                    return False
+                # Native may already have delivered the card; another mode
+                # would send the song twice.
+                logger.warning(
+                    f"WeChat music card outcome unknown, not falling back: {e}"
+                )
+                return True
         music_data = {
             "type": card_type or "custom",
             "url": song.page_url or song.audio_url,
@@ -839,7 +855,11 @@ class MusicSender:
         target_modes = modes if modes is not None else self.cfg.send_config.send_modes
 
         for mode in target_modes:
-            if mode == "native_card" and not song.card_type:
+            if (
+                mode == "native_card"
+                and not song.card_type
+                and event.get_platform_name() != "wechat_native"
+            ):
                 logger.debug(
                     f"{player.platform.name} does not support card sending; skipping"
                 )

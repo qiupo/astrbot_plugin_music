@@ -3,13 +3,16 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from astrbot.core.message.components import Music
+from astrbot.core.message.components import Music, Plain
+from astrbot.core.message.message_event_result import MessageChain
 
 from core.model import Song
 from core.sender import MusicSender
 
 
 class FakeEvent:
+    unified_msg_origin = "wechat_native:FriendMessage:peer"
+
     def __init__(self, platform: str, error: Exception | None = None) -> None:
         self.platform = platform
         self.error = error
@@ -18,18 +21,71 @@ class FakeEvent:
     def get_platform_name(self) -> str:
         return self.platform
 
+    def get_sender_id(self) -> str:
+        return "user"
+
+    def get_sender_name(self) -> str:
+        return "user"
+
+    def plain_result(self, text: str):
+        return MessageChain(chain=[Plain(text)])
+
     async def send(self, message) -> None:
-        if self.error:
+        # Only the music card fails; later fallback messages go through.
+        if self.error and isinstance(message.chain[0], Music):
             raise self.error
         self.sent.append(message)
+
+
+class NativeAPIError(Exception):
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"Native API HTTP {status}")
+
+
+class SendError(Exception):
+    def __init__(self, state: str) -> None:
+        self.state = state
+        super().__init__(f"Native send requires inspection: {state}")
 
 
 def make_sender() -> MusicSender:
     sender = object.__new__(MusicSender)
     sender.cfg = SimpleNamespace(
-        send_config=SimpleNamespace(record_unsupported=[], file_unsupported=[])
+        send_config=SimpleNamespace(
+            record_unsupported=[],
+            file_unsupported=[],
+            ark_key="",
+            enable_comments=False,
+            enable_lyrics=False,
+        ),
+        search_config=SimpleNamespace(recall_select=False),
+    )
+    sender._selection_message_ids = {}
+
+    async def record_play(platform, song) -> None:
+        pass
+
+    sender.music_service = SimpleNamespace(
+        store=SimpleNamespace(record_play=record_play)
     )
     return sender
+
+
+class FakePlayer:
+    platform = SimpleNamespace(name="netease", display_name="网易云")
+
+    async def fetch_extra(self, song: Song) -> Song:
+        return song
+
+
+async def send_song(event: FakeEvent, song: Song) -> list:
+    """Send through native_card with a text fallback; return what was sent."""
+    sent, _ = await make_sender().send_song(
+        event, FakePlayer(), song, modes=["native_card", "text"]
+    )
+    assert sent
+    return [type(message.chain[0]) for message in event.sent]
 
 
 def make_song(**fields) -> Song:
@@ -80,9 +136,39 @@ async def test_wechat_native_card_sends_music_component() -> None:
 
 
 @pytest.mark.asyncio
-async def test_wechat_native_card_failure_falls_through() -> None:
-    event = FakeEvent("wechat_native", ValueError("rejected"))
-    assert not await make_sender()._send_card(event, None, make_song())
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("rejected"), NativeAPIError(400), SendError("failed")],
+)
+async def test_rejected_wechat_card_falls_back_to_next_mode(error) -> None:
+    event = FakeEvent("wechat_native", error)
+    assert await send_song(event, make_song()) == [Plain]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError(), NativeAPIError(503), SendError("needs_review")],
+)
+async def test_unconfirmed_wechat_card_is_not_sent_again(error) -> None:
+    event = FakeEvent("wechat_native", error)
+    assert await send_song(event, make_song()) == []
+
+
+@pytest.mark.asyncio
+async def test_wechat_card_does_not_need_card_type() -> None:
+    event = FakeEvent("wechat_native")
+    assert await send_song(event, make_song(card_type=None)) == [Music]
+
+
+@pytest.mark.asyncio
+async def test_qq_card_still_needs_card_type(monkeypatch) -> None:
+    async def send_msg(event, payloads):
+        raise AssertionError("a card was sent")
+
+    monkeypatch.setattr(MusicSender, "send_msg", staticmethod(send_msg))
+    event = FakeEvent("aiocqhttp")
+    assert await send_song(event, make_song(card_type=None)) == [Plain]
 
 
 @pytest.mark.asyncio
